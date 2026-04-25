@@ -1155,10 +1155,35 @@ class SymmDeviceMemory:
         # Initialize UC handles list
         self.uc_handles = [0] * self.group_size
 
-        # Allocate local GPU memory
-        self.uc_handles[self.group_rank] = checkCudaErrors(
-            cuda.cuMemCreate(self.allocation_size, allocation_prop, 0)
-        )
+        # Try the per-rank allocation, capturing failure so we can vote with
+        # peers before entering the cross-rank handle exchange below. Without
+        # this guard, a one-rank OOM in cuMemCreate raises and unwinds, while
+        # peer ranks block forever inside the subsequent allgather.
+        local_err: Optional[str] = None
+        try:
+            self.uc_handles[self.group_rank] = checkCudaErrors(
+                cuda.cuMemCreate(self.allocation_size, allocation_prop, 0)
+            )
+            local_ok = 1
+        except Exception as e:
+            local_err = repr(e)
+            local_ok = 0
+
+        # Vote across ranks. The same comm_backend is used by the handle
+        # allgather below, so a transport failure here would also have hung
+        # there; we are not introducing a new failure mode, just surfacing
+        # an existing one before peers commit to the collective.
+        votes = self._exchanger.comm.allgather(local_ok)
+        if not all(votes):
+            if local_ok:
+                cuda.cuMemRelease(self.uc_handles[self.group_rank])
+                self.uc_handles[self.group_rank] = 0
+            failed_ranks = [r for r, ok in enumerate(votes) if not ok]
+            raise RuntimeError(
+                "cuMemCreate failed on "
+                f"{len(failed_ranks)}/{len(votes)} ranks: {failed_ranks}. "
+                f"Local error on rank {self.group_rank}: {local_err}"
+            )
 
         # Export local handle to shareable handle
         local_shareable_uc_handle = checkCudaErrors(
